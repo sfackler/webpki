@@ -67,6 +67,7 @@ pub use error::{
     UnsupportedSignatureAlgorithmForPublicKeyContext,
 };
 pub use rpk_entity::RawPublicKeyEntity;
+pub use subject_name::DirectoryNameConstraintMatcher;
 pub use trust_anchor::anchor_from_trusted_cert;
 #[cfg(feature = "alloc")]
 pub use trust_anchor::spki_for_anchor;

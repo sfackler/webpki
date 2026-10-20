@@ -18,6 +18,7 @@ pub(crate) use ip_address::verify_ip_address_names;
 pub(crate) fn check_name_constraints(
     constraints: Option<&mut untrusted::Reader<'_>>,
     path: &PathNode<'_>,
+    directory_names: Option<&dyn DirectoryNameConstraintMatcher>,
     budget: &mut Budget,
 ) -> Result<(), Error> {
     let Some(constraints) = constraints else {
@@ -59,6 +60,7 @@ pub(crate) fn check_name_constraints(
                 name,
                 permitted_subtrees,
                 excluded_subtrees,
+                directory_names,
                 budget,
             )
         });
@@ -67,10 +69,17 @@ pub(crate) fn check_name_constraints(
             return Err(err);
         }
 
+        // RFC 5280 section 4.2.1.10 only constrains a subject when it is non-empty. Without a
+        // matcher every subject is checked, preserving the historical fail-closed behavior.
+        if directory_names.is_some() && path.cert.subject.is_empty() {
+            continue;
+        }
+
         let result = check_presented_id_conforms_to_constraints(
-            GeneralName::DirectoryName,
+            GeneralName::DirectoryName(DirectoryName::Subject(path.cert.subject)),
             permitted_subtrees,
             excluded_subtrees,
+            directory_names,
             budget,
         );
 
@@ -86,6 +95,7 @@ fn check_presented_id_conforms_to_constraints(
     name: GeneralName<'_>,
     permitted_subtrees: Option<untrusted::Input<'_>>,
     excluded_subtrees: Option<untrusted::Input<'_>>,
+    directory_names: Option<&dyn DirectoryNameConstraintMatcher>,
     budget: &mut Budget,
 ) -> Option<Result<(), Error>> {
     let subtrees = [
@@ -133,26 +143,41 @@ fn check_presented_id_conforms_to_constraints(
                 }
                 (GeneralName::DnsName(_), _) => continue,
 
-                (GeneralName::DirectoryName, GeneralName::DirectoryName) => Ok(
-                    // Reject any uses of directory name constraints; we don't implement this.
-                    //
-                    // Rejecting everything technically confirms to RFC5280:
-                    //
-                    //   "If a name constraints extension that is marked as critical imposes constraints
-                    //    on a particular name form, and an instance of that name form appears in the
-                    //    subject field or subjectAltName extension of a subsequent certificate, then
-                    //    the application MUST either process the constraint or _reject the certificate_."
-                    //
-                    // TODO: rustls/webpki#19
-                    //
-                    // Rejection is achieved by not matching any PermittedSubtrees, and matching all
-                    // ExcludedSubtrees.
-                    match subtrees {
-                        Subtrees::Permitted => false,
-                        Subtrees::Excluded => true,
-                    },
-                ),
-                (GeneralName::DirectoryName, _) => continue,
+                (GeneralName::DirectoryName(name), GeneralName::DirectoryName(base)) => {
+                    match (subtrees, directory_names) {
+                        // Only permitted subtrees are delegated, where a mismatch fails closed.
+                        // Proving that a name is *not* within an excluded subtree requires a
+                        // complete RFC 5280 name comparison, so excluded subtrees keep matching
+                        // every name.
+                        (Subtrees::Permitted, Some(matcher)) => {
+                            name.rdn_sequence().and_then(|name| {
+                                base.rdn_sequence().and_then(|base| {
+                                    matcher.is_within(
+                                        base.as_slice_less_safe(),
+                                        name.as_slice_less_safe(),
+                                    )
+                                })
+                            })
+                        }
+                        // Without a `DirectoryNameConstraintMatcher`, reject any uses of
+                        // directory name constraints.
+                        //
+                        // Rejecting everything technically confirms to RFC5280:
+                        //
+                        //   "If a name constraints extension that is marked as critical imposes constraints
+                        //    on a particular name form, and an instance of that name form appears in the
+                        //    subject field or subjectAltName extension of a subsequent certificate, then
+                        //    the application MUST either process the constraint or _reject the certificate_."
+                        //
+                        // TODO: rustls/webpki#19
+                        //
+                        // Rejection is achieved by not matching any PermittedSubtrees, and matching all
+                        // ExcludedSubtrees.
+                        (Subtrees::Permitted, None) => Ok(false),
+                        (Subtrees::Excluded, _) => Ok(true),
+                    }
+                }
+                (GeneralName::DirectoryName(_), _) => continue,
 
                 (GeneralName::IpAddress(name), GeneralName::IpAddress(base)) => {
                     ip_address::presented_id_matches_constraint(name, base)
@@ -223,6 +248,48 @@ enum Subtrees {
     Excluded,
 }
 
+/// Evaluates permitted `directoryName` name constraints, which webpki does not implement itself.
+///
+/// webpki still decides which names are checked against which constraints and how the results
+/// of individual comparisons combine; an implementation only decides whether one name is within
+/// the subtree rooted at another.
+///
+/// Without a matcher, every presented directory name is outside every permitted
+/// `directoryName` subtree. Excluded `directoryName` subtrees reject every presented directory
+/// name regardless of the matcher.
+pub trait DirectoryNameConstraintMatcher {
+    /// Returns whether `presented` is within the subtree rooted at `constraint`, as defined by
+    /// [RFC 5280 section 4.2.1.10](https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10).
+    ///
+    /// Both names are the DER-encoded contents of an `RDNSequence`, without its outer
+    /// `SEQUENCE` tag and length, matching [`crate::Cert::subject()`]. `presented` is either a
+    /// non-empty certificate subject or a `directoryName` subjectAltName entry.
+    ///
+    /// Returning `false` lets other permitted subtrees match; returning an error rejects the
+    /// candidate path. Implementations that cannot fully compare two names should return `false`.
+    fn is_within(&self, constraint: &[u8], presented: &[u8]) -> Result<bool, Error>;
+}
+
+/// A presented or constraint `directoryName`.
+#[derive(Clone, Copy)]
+pub(crate) enum DirectoryName<'a> {
+    /// A certificate subject: the contents of the `Name` `SEQUENCE`.
+    Subject(untrusted::Input<'a>),
+    /// The value of an `[4] EXPLICIT Name` GeneralName, which is still wrapped in a `SEQUENCE`.
+    GeneralName(untrusted::Input<'a>),
+}
+
+impl<'a> DirectoryName<'a> {
+    fn rdn_sequence(self) -> Result<untrusted::Input<'a>, Error> {
+        match self {
+            Self::Subject(name) => Ok(name),
+            Self::GeneralName(name) => name.read_all(Error::BadDer, |reader| {
+                der::expect_tag(reader, der::Tag::Sequence)
+            }),
+        }
+    }
+}
+
 pub(crate) struct NameIterator<'a> {
     subject_alt_name: Option<untrusted::Reader<'a>>,
 }
@@ -271,7 +338,7 @@ impl<'a> Iterator for NameIterator<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum GeneralName<'a> {
     DnsName(untrusted::Input<'a>),
-    DirectoryName,
+    DirectoryName(DirectoryName<'a>),
     IpAddress(untrusted::Input<'a>),
     UniformResourceIdentifier(untrusted::Input<'a>),
 
@@ -300,7 +367,7 @@ impl<'a> FromDer<'a> for GeneralName<'a> {
         let (tag, value) = der::read_tag_and_get_value(reader)?;
         Ok(match tag {
             DNS_NAME_TAG => DnsName(value),
-            DIRECTORY_NAME_TAG => DirectoryName,
+            DIRECTORY_NAME_TAG => DirectoryName(self::DirectoryName::GeneralName(value)),
             IP_ADDRESS_TAG => IpAddress(value),
             UNIFORM_RESOURCE_IDENTIFIER_TAG => UniformResourceIdentifier(value),
 
@@ -323,7 +390,7 @@ impl fmt::Debug for GeneralName<'_> {
                 "DnsName({:?})",
                 String::from_utf8_lossy(name.as_slice_less_safe())
             ),
-            GeneralName::DirectoryName => write!(f, "DirectoryName"),
+            GeneralName::DirectoryName(_) => write!(f, "DirectoryName"),
             GeneralName::IpAddress(ip) => {
                 write!(f, "IpAddress({:?})", IpAddrSlice(ip.as_slice_less_safe()))
             }
@@ -414,7 +481,13 @@ mod tests {
             "DnsName(\"example.com\")"
         );
 
-        assert_eq!(format!("{:?}", GeneralName::DirectoryName), "DirectoryName");
+        assert_eq!(
+            format!(
+                "{:?}",
+                GeneralName::DirectoryName(DirectoryName::Subject(untrusted::Input::from(&[])))
+            ),
+            "DirectoryName"
+        );
 
         assert_eq!(
             format!(

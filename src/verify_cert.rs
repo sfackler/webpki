@@ -14,6 +14,7 @@ use crate::end_entity::EndEntityCert;
 use crate::error::Error;
 #[cfg(feature = "alloc")]
 use crate::spki_for_anchor;
+use crate::subject_name::DirectoryNameConstraintMatcher;
 use crate::{DerTypeId, public_values_eq, subject_name};
 
 /// Build a [`VerifiedPath`] for an end-entity certificate from the given trust anchors.
@@ -27,6 +28,7 @@ pub struct PathBuilder<'a, 'p> {
     pub(crate) revocation: Option<RevocationOptions<'a>>,
     #[expect(clippy::type_complexity)]
     pub(crate) verify_path: Option<&'a dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>>,
+    pub(crate) directory_names: Option<&'a dyn DirectoryNameConstraintMatcher>,
 }
 
 impl<'a, 'p: 'a> PathBuilder<'a, 'p> {
@@ -58,7 +60,20 @@ impl<'a, 'p: 'a> PathBuilder<'a, 'p> {
             intermediate_certs,
             revocation,
             verify_path: None,
+            directory_names: None,
         }
+    }
+
+    /// Evaluate `directoryName` name constraints with `matcher`.
+    ///
+    /// By default, any `directoryName` name constraint that applies to a certificate in a
+    /// candidate path rejects that path.
+    pub fn with_directory_name_constraints(
+        mut self,
+        matcher: &'a dyn DirectoryNameConstraintMatcher,
+    ) -> Self {
+        self.directory_names = Some(matcher);
+        self
     }
 
     /// Set a path verification function to use for path building.
@@ -118,7 +133,12 @@ impl<'a, 'p: 'a> PathBuilder<'a, 'p> {
 
                 let node = path.node();
                 self.check_signed_chain(&node, time, trust_anchor, budget)?;
-                check_signed_chain_name_constraints(&node, trust_anchor, budget)?;
+                check_signed_chain_name_constraints(
+                    &node,
+                    trust_anchor,
+                    self.directory_names,
+                    budget,
+                )?;
 
                 let Some(verify) = self.verify_path else {
                     return Ok(trust_anchor);
@@ -317,6 +337,7 @@ impl<'a> AsRef<[Option<Cert<'a>>]> for Intermediates<'a> {
 fn check_signed_chain_name_constraints(
     path: &PathNode<'_>,
     trust_anchor: &TrustAnchor<'_>,
+    directory_names: Option<&dyn DirectoryNameConstraintMatcher>,
     budget: &mut Budget,
 ) -> Result<(), ControlFlow<Error, Error>> {
     let mut name_constraints = trust_anchor
@@ -326,7 +347,7 @@ fn check_signed_chain_name_constraints(
 
     for path in path.iter() {
         untrusted::read_all_optional(name_constraints, Error::BadDer, |value| {
-            subject_name::check_name_constraints(value, &path, budget)
+            subject_name::check_name_constraints(value, &path, directory_names, budget)
         })?;
 
         name_constraints = path.cert.name_constraints;
